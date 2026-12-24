@@ -58,6 +58,12 @@ if command -v plymouth >/dev/null && ! grep -q '^HOOKS=.*plymouth' /etc/mkinitcp
     sed -i -E 's/^(HOOKS=\(.*)(\bkms\b|\bmodconf\b)/\1\2 plymouth/' /etc/mkinitcpio.conf
     grep -q '^HOOKS=.*plymouth' /etc/mkinitcpio.conf && mkinitcpio -P >/dev/null 2>&1
 fi
+# settings of the live system: lid and suspend keys work again, no SSH login as root,
+# log is kept on disk, no autologin on tty1. The SSH server itself is off on new installs.
+rm -f /etc/systemd/logind.conf.d/do-not-suspend.conf /etc/ssh/sshd_config.d/10-archiso.conf \
+    /etc/systemd/journald.conf.d/volatile-storage.conf /etc/systemd/system/getty@tty1.service.d/autologin.conf
+mkdir -p /var/log/journal
+systemctl disable sshd.service 2>/dev/null
 # no live-ISO welcome text, rate-mirrors timer not masked (pacman error on its updates)
 : > /etc/motd
 [ "$(readlink /etc/systemd/system/cachyos-rate-mirrors.timer 2>/dev/null)" = /dev/null ] && rm -f /etc/systemd/system/cachyos-rate-mirrors.timer

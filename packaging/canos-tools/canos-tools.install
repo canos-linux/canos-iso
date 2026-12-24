@@ -94,6 +94,24 @@ _canos_upgrade() {
         printf '\n# CanOS: system info when a terminal opens (canos-fetch --full shows everything)\n[ -z "${CANOS_NO_FETCH:-}" ] && command -v canos-fetch >/dev/null && canos-fetch\n' >> "$f"
     done
 
+    # settings of the live system that must not stay on an installed one:
+    # lid/suspend keys ignored, SSH login as root, log only in RAM, tty1 autologin of the live user
+    local d=/etc/systemd/logind.conf.d/do-not-suspend.conf
+    if grep -q '^HandleLidSwitch=ignore' "$d" 2>/dev/null; then
+        rm -f "$d"
+        systemctl reload systemd-logind >/dev/null 2>&1
+    fi
+    if grep -q '^PermitRootLogin yes' /etc/ssh/sshd_config.d/10-archiso.conf 2>/dev/null; then
+        rm -f /etc/ssh/sshd_config.d/10-archiso.conf
+        systemctl try-reload-or-restart sshd >/dev/null 2>&1
+    fi
+    if grep -q '^Storage=volatile' /etc/systemd/journald.conf.d/volatile-storage.conf 2>/dev/null; then
+        rm -f /etc/systemd/journald.conf.d/volatile-storage.conf
+        mkdir -p /var/log/journal
+    fi
+    grep -q 'autologin liveuser' /etc/systemd/system/getty@tty1.service.d/autologin.conf 2>/dev/null \
+        && rm -f /etc/systemd/system/getty@tty1.service.d/autologin.conf
+
     # no live-ISO welcome text on installed systems
     grep -q 'Live environment' /etc/motd 2>/dev/null && : > /etc/motd
     # the ISO masks cachyos-rate-mirrors.timer -> pacman showed an error on every update of that package
