@@ -6,7 +6,7 @@ pkgdesc="Canvas – the desktop of CanOS (Quickshell shell for Hyprland)"
 arch=(any)
 url="https://github.com/canos-linux/canvas"
 license=(GPL-3.0-only)
-depends=(quickshell hyprland wf-recorder slurp curl python bibata-cursor-theme pacman-contrib)
+depends=(quickshell hyprland wf-recorder slurp curl python bibata-cursor-theme pacman-contrib imagemagick tesseract tesseract-data-eng tesseract-data-deu)
 install=canvas.install
 optdepends=('hyprsunset: night light' 'udiskie: automount USB drives' 'kdeconnect: connect your phone' 'fd: faster file search in the launcher')
 
