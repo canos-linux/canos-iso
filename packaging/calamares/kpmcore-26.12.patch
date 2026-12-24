@@ -1,0 +1,455 @@
+From 72ff222af5265bf36a01183f725723da30e7cab0 Mon Sep 17 00:00:00 2001
+From: Peter Jung <ptr1337@cachyos.org>
+Date: Thu, 24 Dec 2026 16:40:20 +0100
+Subject: [PATCH] partition: Fix filesystem detection and ZFS encryption with
+ KPMcore 26.12
+
+Use untranslated filesystem identifiers for configuration and global
+storage. Preserve the resolved type on case-insensitive matches so
+Btrfs stays selected and the bootloader gets the root subvolume.
+
+Use the selected filesystem for encryption policy and passphrase
+validation. Restore the configured pre-check after a forced disable
+and refresh validation feedback across hidden page transitions.
+
+Signed-off-by: Peter Jung <ptr1337@cachyos.org>
+---
+ src/libcalamares/partition/FileSystem.cpp   |  2 +-
+ src/libcalamares/partition/FileSystem.h     | 11 +++
+ src/libcalamares/partition/KPMTests.cpp     |  6 +-
+ src/modules/partition/Config.cpp            |  4 +-
+ src/modules/partition/core/PartUtils.cpp    | 28 ++++----
+ src/modules/partition/gui/ChoicePage.cpp    | 78 +++++++++------------
+ src/modules/partition/gui/ChoicePage.h      |  2 +-
+ src/modules/partition/gui/EncryptWidget.cpp | 34 +++++----
+ src/modules/partition/gui/EncryptWidget.h   |  3 +-
+ src/modules/partition/tests/ConfigTests.cpp | 15 ++++
+ 10 files changed, 98 insertions(+), 85 deletions(-)
+
+diff --git a/src/libcalamares/partition/FileSystem.cpp b/src/libcalamares/partition/FileSystem.cpp
+index 51c74864e..d4e85f257 100644
+--- a/src/libcalamares/partition/FileSystem.cpp
++++ b/src/libcalamares/partition/FileSystem.cpp
+@@ -79,7 +79,7 @@ untranslatedFS( FileSystem::Type t )
+     case FileSystem::Type::ReiserFS:
+         return QStringLiteral( "reiserfs" );
+     default:
+-        return FileSystem::nameForType( t, { QStringLiteral( "C" ) } );
++        return kpmcoreFilesystemName( t );
+     }
+     QT_WARNING_POP
+ }
+diff --git a/src/libcalamares/partition/FileSystem.h b/src/libcalamares/partition/FileSystem.h
+index 36291e7af..d5271aac7 100644
+--- a/src/libcalamares/partition/FileSystem.h
++++ b/src/libcalamares/partition/FileSystem.h
+@@ -29,6 +29,17 @@ namespace Partition
+ {
+ QString DLLEXPORT prettyNameForFileSystemType( FileSystem::Type t );
+ 
++// KPMcore 26.12 returns display names even for the C locale.
++static inline QString
++kpmcoreFilesystemName( FileSystem::Type t )
++{
++#if WITH_KPMcore >= 0x261200
++    return FileSystem::untranslatedNameForType( t );
++#else
++    return FileSystem::nameForType( t, { QStringLiteral( "C" ) } );
++#endif
++}
++
+ /** @brief Returns a machine-readable identifier for the filesystem type
+  *
+  * This identifier is  used in filesystem manipulation --
+diff --git a/src/libcalamares/partition/KPMTests.cpp b/src/libcalamares/partition/KPMTests.cpp
+index 910627902..fcbf94bb1 100644
+--- a/src/libcalamares/partition/KPMTests.cpp
++++ b/src/libcalamares/partition/KPMTests.cpp
+@@ -68,15 +68,12 @@ KPMTests::testFSNames()
+ {
+     cDebug() << "FileSystem names according to KPMCore:";
+ 
+-    // This uses KPMCore directly, rather than Calamares partition/FileSystem.h
+-    // which doesn't wrap nameForType() -- it just provides more meaningful
+-    // names for FS naming on FileSystem objects.
+     QStringList fsNames;
+     const auto fstypes = FileSystem::types();
+     fsNames.reserve( fstypes.count() );
+     for ( const auto t : fstypes )
+     {
+-        QString s = FileSystem::nameForType( t, { "C" } );  // Untranslated
++        QString s = Calamares::Partition::kpmcoreFilesystemName( t );
+         cDebug() << Logger::SubEntry << s;
+         fsNames.append( s );
+     }
+@@ -93,6 +90,7 @@ KPMTests::testFSNames()
+         calaFSNames.append( s );
+     }
+ 
++    QCOMPARE( Calamares::Partition::untranslatedFS( FileSystem::Btrfs ), QStringLiteral( "btrfs" ) );
+     QVERIFY( calaFSNames.contains( "ext2" ) );
+     QVERIFY( calaFSNames.contains( "ext4" ) );
+     QVERIFY( !calaFSNames.contains( "reiser" ) );
+diff --git a/src/modules/partition/Config.cpp b/src/modules/partition/Config.cpp
+index 2cb53d9b0..553f4062c 100644
+--- a/src/modules/partition/Config.cpp
++++ b/src/modules/partition/Config.cpp
+@@ -380,7 +380,7 @@ Config::fillConfigurationFSTypes( const QVariantMap& configurationMap )
+ 
+     // TODO: canonicalize the names? How is translation supposed to work?
+     m_eraseFsTypes = Calamares::getStringList( configurationMap, "availableFileSystemTypes" );
+-    if ( !m_eraseFsTypes.contains( fsRealName ) )
++    if ( !m_eraseFsTypes.contains( fsRealName, Qt::CaseInsensitive ) )
+     {
+         if ( !m_eraseFsTypes.isEmpty() )
+         {
+@@ -408,7 +408,7 @@ Config::fillConfigurationFSTypes( const QVariantMap& configurationMap )
+     gs->insert( "luksFileSystemType", luksGenerationNames().find( luksGeneration ) );
+ 
+     Q_ASSERT( !m_eraseFsTypes.isEmpty() );
+-    Q_ASSERT( m_eraseFsTypes.contains( fsRealName ) );
++    Q_ASSERT( m_eraseFsTypes.contains( fsRealName, Qt::CaseInsensitive ) );
+     m_eraseFsTypeChoice = fsRealName;
+     m_replaceFileSystemChoice = fsRealName;
+ 
+diff --git a/src/modules/partition/core/PartUtils.cpp b/src/modules/partition/core/PartUtils.cpp
+index 3652c5c0f..717336116 100644
+--- a/src/modules/partition/core/PartUtils.cpp
++++ b/src/modules/partition/core/PartUtils.cpp
+@@ -17,6 +17,7 @@
+ 
+ #include "GlobalStorage.h"
+ #include "JobQueue.h"
++#include "partition/FileSystem.h"
+ #include "partition/Mount.h"
+ #include "partition/PartitionIterator.h"
+ #include "partition/PartitionQuery.h"
+@@ -587,10 +588,14 @@ canonicalFilesystemName( const QString& fsName, FileSystem::Type* fsType )
+         return QStringLiteral( "ext4" );
+     }
+ 
+-    QStringList fsLanguage { QLatin1String( "C" ) };  // Required language list to turn off localization
+-
+-    if ( ( type = FileSystem::typeForName( fsName, fsLanguage ) ) != FileSystem::Unknown )
++#if WITH_KPMcore >= 0x261200
++    const auto exactType = FileSystem::typeForUntranslatedName( fsName );
++#else
++    const auto exactType = FileSystem::typeForName( fsName, { QStringLiteral( "C" ) } );
++#endif
++    if ( exactType != FileSystem::Unknown )
+     {
++        type = exactType;
+         return fsName;
+     }
+ 
+@@ -598,23 +603,15 @@ canonicalFilesystemName( const QString& fsName, FileSystem::Type* fsType )
+     const auto fstypes = FileSystem::types();
+     for ( FileSystem::Type t : fstypes )
+     {
+-        if ( 0 == QString::compare( fsName, FileSystem::nameForType( t, fsLanguage ), Qt::CaseInsensitive ) )
++        const QString fsRealName = Calamares::Partition::kpmcoreFilesystemName( t );
++        if ( 0 == QString::compare( fsName, fsRealName, Qt::CaseInsensitive ) )
+         {
+-            QString fsRealName = FileSystem::nameForType( t, fsLanguage );
+-            if ( fsType )
+-            {
+-                *fsType = t;
+-            }
++            type = t;
+             return fsRealName;
+         }
+     }
+ 
+     cWarning() << "Filesystem" << fsName << "not found, using ext4";
+-    // fsType can be used to check whether fsName was a valid filesystem.
+-    if ( fsType )
+-    {
+-        *fsType = FileSystem::Unknown;
+-    }
+ #ifdef DEBUG_FILESYSTEMS
+     // This bit is for distros who are debugging their settings, and shows
+     // all the strings that KPMCore is matching against for FS type.
+@@ -625,10 +622,11 @@ canonicalFilesystemName( const QString& fsName, FileSystem::Type* fsType )
+         d << "Available types (" << fstypes.count() << ')';
+         for ( FileSystem::Type t : fstypes )
+         {
+-            d << TR( static_cast< int >( t ), FileSystem::nameForType( t, fsLanguage ) );
++            d << TR( static_cast< int >( t ), Calamares::Partition::kpmcoreFilesystemName( t ) );
+         }
+     }
+ #endif
++    // fsType can be used to check whether fsName was a valid filesystem.
+     type = FileSystem::Unknown;
+     return QStringLiteral( "ext4" );
+ }
+diff --git a/src/modules/partition/gui/ChoicePage.cpp b/src/modules/partition/gui/ChoicePage.cpp
+index 385470a4e..7a5533d1c 100644
+--- a/src/modules/partition/gui/ChoicePage.cpp
++++ b/src/modules/partition/gui/ChoicePage.cpp
+@@ -54,6 +54,7 @@
+ #include <QFutureWatcher>
+ #include <QLabel>
+ #include <QListView>
++#include <QSignalBlocker>
+ #include <QtConcurrent/QtConcurrent>
+ 
+ using Calamares::Partition::findPartitionByPath;
+@@ -459,18 +460,6 @@ ChoicePage::continueApplyDeviceChoice()
+ void
+ ChoicePage::onActionChanged()
+ {
+-    if ( m_enableEncryptionWidget )
+-    {
+-        if ( m_config->installChoice() == InstallChoice::Erase && m_eraseFsTypesChoiceComboBox )
+-        {
+-            m_encryptWidget->setFilesystem( FileSystem::typeForName( m_eraseFsTypesChoiceComboBox->currentText() ) );
+-        }
+-        else if ( m_config->installChoice() == InstallChoice::Replace && m_replaceFsTypesChoiceComboBox )
+-        {
+-            m_encryptWidget->setFilesystem( FileSystem::typeForName( m_replaceFsTypesChoiceComboBox->currentText() ) );
+-        }
+-    }
+-
+     Device* currd = selectedDevice();
+     if ( currd )
+     {
+@@ -494,6 +483,7 @@ void
+ ChoicePage::applyActionChoice( InstallChoice choice )
+ {
+     cDebug() << "InstallChoice" << choice << Config::installChoiceNames().find( choice );
++    updateEncryptionWidget( choice );
+     m_beforePartitionBarsView->selectionModel()->disconnect( SIGNAL( currentRowChanged( QModelIndex, QModelIndex ) ) );
+     auto priorSelection = m_beforePartitionBarsView->selectionModel()->currentIndex();
+     m_beforePartitionBarsView->selectionModel()->clearSelection();
+@@ -1062,15 +1052,6 @@ ChoicePage::updateActionChoicePreview( InstallChoice choice )
+     {
+     case InstallChoice::Alongside:
+     {
+-        if ( m_enableEncryptionWidget )
+-        {
+-            m_encryptWidget->show();
+-            if ( m_config->preCheckEncryption() && !m_preCheckActivated )
+-            {
+-                m_encryptWidget->setEncryptionCheckbox( true );
+-                m_preCheckActivated = true;
+-            }
+-        }
+         m_previewBeforeLabel->setText( tr( "Current:", "@label" ) );
+         m_selectLabel->setText( tr( "<strong>Select a partition to shrink, "
+                                     "then drag the bottom bar to resize</strong>" ) );
+@@ -1122,15 +1103,6 @@ ChoicePage::updateActionChoicePreview( InstallChoice choice )
+     case InstallChoice::Erase:
+     case InstallChoice::Replace:
+     {
+-        if ( shouldShowEncryptWidget( choice ) )
+-        {
+-            m_encryptWidget->show();
+-            if ( m_config->preCheckEncryption() && !m_preCheckActivated )
+-            {
+-                m_encryptWidget->setEncryptionCheckbox( true );
+-                m_preCheckActivated = true;
+-            }
+-        }
+         m_previewBeforeLabel->setText( tr( "Current:", "@label" ) );
+         m_afterPartitionBarsView = new PartitionBarsView( m_previewAfterFrame );
+         m_afterPartitionBarsView->setNestedPartitionsMode( mode );
+@@ -1186,7 +1158,6 @@ ChoicePage::updateActionChoicePreview( InstallChoice choice )
+         m_previewAfterFrame->hide();
+         m_previewBeforeLabel->setText( tr( "Current:", "@label" ) );
+         m_previewAfterLabel->hide();
+-        m_encryptWidget->hide();
+         break;
+     }
+ 
+@@ -1777,22 +1748,43 @@ ChoicePage::createBootloaderPanel()
+     return panelWidget;
+ }
+ 
+-bool
+-ChoicePage::shouldShowEncryptWidget( Config::InstallChoice choice ) const
++void
++ChoicePage::updateEncryptionWidget( InstallChoice choice )
+ {
+-    bool suitableFS = true;
+-    if ( !m_config->allowZfsEncryption()
+-         && ( ( m_eraseFsTypesChoiceComboBox && m_eraseFsTypesChoiceComboBox->isVisible()
+-                && m_eraseFsTypesChoiceComboBox->currentText() == "zfs" )
+-              || ( m_replaceFsTypesChoiceComboBox && m_replaceFsTypesChoiceComboBox->isVisible()
+-                   && m_replaceFsTypesChoiceComboBox->currentText() == "zfs" ) ) )
++    if ( !m_enableEncryptionWidget || choice == InstallChoice::Manual || choice == InstallChoice::NoChoice )
++    {
++        m_encryptWidget->hide();
++        return;
++    }
++
++    auto fsType = m_config->defaultFsType();
++    if ( choice == InstallChoice::Erase || choice == InstallChoice::Replace )
++    {
++        const auto fsName = choice == InstallChoice::Erase ? m_config->eraseFsType() : m_config->replaceModeFilesystem();
++        PartUtils::canonicalFilesystemName( fsName, &fsType );
++    }
++
++    // Programmatic checkbox changes must not re-enter applyActionChoice().
++    const QSignalBlocker blocker( m_encryptWidget );
++    m_encryptWidget->setFilesystem( fsType );
++    if ( fsType == FileSystem::Zfs && !m_config->allowZfsEncryption() )
+     {
+-        suitableFS = false;
++        if ( m_encryptWidget->isEncryptionCheckboxChecked() )
++        {
++            // Only reapply the default if we forced encryption off.
++            m_preCheckActivated = false;
++            m_encryptWidget->setEncryptionCheckbox( false );
++        }
++        m_encryptWidget->hide();
++        return;
+     }
+ 
+-    const bool suitableChoice
+-        = choice == InstallChoice::Erase || choice == InstallChoice::Alongside || choice == InstallChoice::Replace;
+-    return suitableChoice && m_enableEncryptionWidget && suitableFS;
++    m_encryptWidget->show();
++    if ( m_config->preCheckEncryption() && !m_preCheckActivated )
++    {
++        m_encryptWidget->setEncryptionCheckbox( true );
++        m_preCheckActivated = true;
++    }
+ }
+ 
+ void
+diff --git a/src/modules/partition/gui/ChoicePage.h b/src/modules/partition/gui/ChoicePage.h
+index b1168eb16..08a4ae436 100644
+--- a/src/modules/partition/gui/ChoicePage.h
++++ b/src/modules/partition/gui/ChoicePage.h
+@@ -129,7 +129,7 @@ private:
+ 
+     void updateDeviceStatePreview();
+     void updateActionChoicePreview( Config::InstallChoice choice );
+-    bool shouldShowEncryptWidget( Config::InstallChoice choice ) const;
++    void updateEncryptionWidget( Config::InstallChoice choice );
+     void setupActions();
+     OsproberEntryList getOsproberEntriesForDevice( Device* device ) const;
+     void doAlongsideApply();
+diff --git a/src/modules/partition/gui/EncryptWidget.cpp b/src/modules/partition/gui/EncryptWidget.cpp
+index 58c1f5143..753eda11e 100644
+--- a/src/modules/partition/gui/EncryptWidget.cpp
++++ b/src/modules/partition/gui/EncryptWidget.cpp
+@@ -96,29 +96,26 @@ EncryptWidget::reset( bool checkVisible )
+     m_ui->m_confirmLineEdit->setVisible( !checkVisible );
+ }
+ 
++bool
++EncryptWidget::isZfsPassphraseTooShort( const QString& passphrase ) const
++{
++    return m_filesystem == FileSystem::Zfs && passphrase.length() < ZFS_MIN_LENGTH;
++}
++
+ EncryptWidget::Encryption
+ EncryptWidget::state() const
+ {
+-    Encryption newState = Encryption::Unconfirmed;
+-
+-    if ( m_ui->m_encryptCheckBox->isChecked() || !m_ui->m_encryptCheckBox->isVisible() )
++    if ( !m_ui->m_encryptCheckBox->isChecked() && m_ui->m_encryptCheckBox->isVisible() )
+     {
+-        if ( !m_ui->m_passphraseLineEdit->text().isEmpty()
+-             && m_ui->m_passphraseLineEdit->text() == m_ui->m_confirmLineEdit->text() )
+-        {
+-            newState = Encryption::Confirmed;
+-        }
+-        else
+-        {
+-            newState = Encryption::Unconfirmed;
+-        }
++        return Encryption::Disabled;
+     }
+-    else
++
++    const QString passphrase = m_ui->m_passphraseLineEdit->text();
++    if ( passphrase.isEmpty() || isZfsPassphraseTooShort( passphrase ) || passphrase != m_ui->m_confirmLineEdit->text() )
+     {
+-        newState = Encryption::Disabled;
++        return Encryption::Unconfirmed;
+     }
+-
+-    return newState;
++    return Encryption::Confirmed;
+ }
+ 
+ void
+@@ -155,7 +152,8 @@ applyPixmap( QLabel* label, Calamares::ImageType pixmap )
+ void
+ EncryptWidget::updateState( const bool notify )
+ {
+-    if ( m_ui->m_passphraseLineEdit->isVisible() )
++    // The filesystem can change while the entire widget is hidden.
++    if ( m_ui->m_passphraseLineEdit->isVisibleTo( this ) )
+     {
+         QString p1 = m_ui->m_passphraseLineEdit->text();
+         QString p2 = m_ui->m_confirmLineEdit->text();
+@@ -165,7 +163,7 @@ EncryptWidget::updateState( const bool notify )
+             applyPixmap( m_ui->m_iconLabel, Calamares::StatusWarning );
+             m_ui->m_iconLabel->setToolTip( tr( "Please enter the same passphrase in both boxes.", "@tooltip" ) );
+         }
+-        else if ( m_filesystem == FileSystem::Zfs && p1.length() < ZFS_MIN_LENGTH )
++        else if ( isZfsPassphraseTooShort( p1 ) )
+         {
+             applyPixmap( m_ui->m_iconLabel, Calamares::StatusError );
+             m_ui->m_iconLabel->setToolTip(
+diff --git a/src/modules/partition/gui/EncryptWidget.h b/src/modules/partition/gui/EncryptWidget.h
+index 6f3db7532..4727b7022 100644
+--- a/src/modules/partition/gui/EncryptWidget.h
++++ b/src/modules/partition/gui/EncryptWidget.h
+@@ -59,6 +59,7 @@ signals:
+     void stateChanged( Encryption );
+ 
+ private:
++    bool isZfsPassphraseTooShort( const QString& passphrase ) const;
+     void updateState( const bool notify = true );
+     void onPassphraseEdited();
+     void onCheckBoxStateChanged( Calamares::checkBoxStateType checked );
+@@ -66,7 +67,7 @@ private:
+     Ui::EncryptWidget* m_ui;
+     Encryption m_state;
+ 
+-    FileSystem::Type m_filesystem;
++    FileSystem::Type m_filesystem = FileSystem::Unknown;
+ };
+ 
+ #endif  // ENCRYPTWIDGET_H
+diff --git a/src/modules/partition/tests/ConfigTests.cpp b/src/modules/partition/tests/ConfigTests.cpp
+index 0e030d57e..93471b8e1 100644
+--- a/src/modules/partition/tests/ConfigTests.cpp
++++ b/src/modules/partition/tests/ConfigTests.cpp
+@@ -34,6 +34,7 @@ public:
+ private Q_SLOTS:
+     void initTestCase();
+     void testEmptyConfig();
++    void testDefaultFilesystemCase();
+     void testLegacySize();
+     void testAll();
+     void testWeirdConfig();
+@@ -86,6 +87,20 @@ ConfigTests::testEmptyConfig()
+     QCOMPARE( gs->value( "efiSystemPartition" ).toString(), "/boot/efi" );  // Default
+ }
+ 
++void
++ConfigTests::testDefaultFilesystemCase()
++{
++    for ( const auto& name : { QStringLiteral( "btrfs" ), QStringLiteral( "BTRFS" ) } )
++    {
++        const QStringList choices { name, QStringLiteral( "ext4" ) };
++        Config c( nullptr );
++        c.setConfigurationMap( { { "defaultFileSystemType", name }, { "availableFileSystemTypes", choices } } );
++        QCOMPARE( c.defaultFsType(), FileSystem::Btrfs );
++        QCOMPARE( c.eraseFsType(), QStringLiteral( "btrfs" ) );
++        QCOMPARE( c.eraseFsTypes(), choices );
++    }
++}
++
+ void
+ ConfigTests::testLegacySize()
+ {
+-- 
+2.56.1
+
